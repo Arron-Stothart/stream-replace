@@ -155,7 +155,7 @@ export function compilePattern(
   flags?: string,
 ): Pattern {
   const { source, flags: canonical, settings } = readSource(pattern, flags);
-  const compiledPattern = compile(parse(source, settings));
+  const compiledPattern = compile([parse(source, settings)]);
 
   function replacer(
     replacement: Replacement,
@@ -163,7 +163,7 @@ export function compilePattern(
   ): Replacer {
     const collector = replacing(
       replacementOf(replacement),
-      compiledPattern.captures,
+      compiledPattern.captures[0],
     );
     return checked(
       createChunkProcessor(compiledPattern, limitOf(options), collector),

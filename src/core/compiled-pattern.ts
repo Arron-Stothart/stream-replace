@@ -24,7 +24,7 @@ type Step =
 
 type Instruction =
   | Step
-  | { readonly kind: 'accept' }
+  | { readonly kind: 'accept'; readonly rule: number }
   | { readonly kind: 'reject' }
   | {
       readonly kind: 'fork';
@@ -37,22 +37,22 @@ type Instruction =
 interface Program {
   readonly entry: number;
   readonly instructions: readonly Instruction[];
-  readonly captures: readonly (string | null)[];
+  readonly captures: readonly (readonly (string | null)[])[];
 }
 
 type State =
   | Step
-  | { readonly kind: 'accept' }
+  | { readonly kind: 'accept'; readonly rule: number }
   | { readonly kind: 'choose'; readonly successors: readonly number[] };
 
 export interface CompiledPattern {
   readonly entry: number;
   readonly states: readonly State[];
-  readonly captures: readonly (string | null)[];
+  readonly captures: readonly (readonly (string | null)[])[];
 }
 
-export function compile(expression: Expression): CompiledPattern {
-  return trackProgress(program(expression));
+export function compile(rules: readonly Expression[]): CompiledPattern {
+  return trackProgress(program(rules));
 }
 
 export function firstCodePoints(
@@ -110,17 +110,18 @@ function capturesIn(root: Expression): Map<number, string | null> {
   return found;
 }
 
-function program(expression: Expression): Program {
-  const instructions: Instruction[] = [];
+function captureNames(expression: Expression): readonly (string | null)[] {
   const named = capturesIn(expression);
   const count = [...named.keys()].reduce(
     (most, index) => Math.max(most, index + 1),
     0,
   );
-  const captures = Array.from(
-    { length: count },
-    (_, index) => named.get(index) ?? null,
-  );
+  return Array.from({ length: count }, (_, index) => named.get(index) ?? null);
+}
+
+function program(rules: readonly Expression[]): Program {
+  const instructions: Instruction[] = [];
+  const captures = rules.map(captureNames);
   const emit = (instruction: Instruction): number => {
     if (instructions.length === MAX_INSTRUCTIONS)
       throw new RangeError(
@@ -129,6 +130,16 @@ function program(expression: Expression): Program {
     return instructions.push(instruction) - 1;
   };
   const reserve = (): number => emit({ kind: 'reject' });
+  const choose = (entries: readonly number[]): number =>
+    entries.length === 0
+      ? emit({ kind: 'reject' })
+      : entries
+          .slice(0, -1)
+          .reduceRight(
+            (fallback, preferred) =>
+              emit({ kind: 'fork', preferred, fallback }),
+            entries[entries.length - 1],
+          );
 
   type Request = readonly [Expression, number];
   type Reset = readonly [from: number, to: number] | null;
@@ -183,18 +194,10 @@ function program(expression: Expression): Program {
           next = yield [expression.parts[index], next];
         return next;
       case 'choice': {
-        if (expression.alternatives.length === 0)
-          return emit({ kind: 'reject' });
         const entries: number[] = [];
         for (const alternative of expression.alternatives)
           entries.push(yield [alternative, next]);
-        return entries
-          .slice(0, -1)
-          .reduceRight(
-            (fallback, preferred) =>
-              emit({ kind: 'fork', preferred, fallback }),
-            entries[entries.length - 1],
-          );
+        return choose(entries);
       }
       case 'repeat': {
         const { body, minimum, maximum, greedy } = expression;
@@ -225,7 +228,14 @@ function program(expression: Expression): Program {
     }
   }
 
-  const stack = [emitExpression(expression, emit({ kind: 'accept' }))];
+  function* emitRules(): Generator<Request, number, number> {
+    const entries: number[] = [];
+    for (const [rule, expression] of rules.entries())
+      entries.push(yield [expression, emit({ kind: 'accept', rule })]);
+    return choose(entries);
+  }
+
+  const stack = [emitRules()];
   let entry = 0;
   while (stack.length > 0) {
     const step = stack[stack.length - 1].next(entry);
@@ -286,7 +296,7 @@ function trackProgress(program: Program): CompiledPattern {
   function lowered(instruction: Instruction, progressed: boolean): State {
     switch (instruction.kind) {
       case 'accept':
-        return { kind: 'accept' };
+        return instruction;
       case 'reject':
         return { kind: 'choose', successors: [] };
       case 'consume':

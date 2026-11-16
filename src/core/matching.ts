@@ -22,7 +22,12 @@ export interface Input {
 export interface Decisions {
   outside(from: number, to: number): void;
   inside(from: number, to: number): void;
-  match(start: number, end: number, captures: readonly (Span | null)[]): void;
+  match(
+    rule: number,
+    start: number,
+    end: number,
+    captures: readonly (Span | null)[],
+  ): void;
 }
 
 type Status = 'blocked' | 'matched' | 'searching' | 'too-long';
@@ -133,7 +138,12 @@ class Vm {
   private threads: Threads;
   private spare: Threads;
   private expanded = false;
-  private candidate: { start: number; end: number; slots: Slots } | null = null;
+  private candidate: {
+    start: number;
+    end: number;
+    slots: Slots;
+    rule: number;
+  } | null = null;
   private at = 0;
   private readonly visited: Int32Array;
   private readonly reached: Int32Array;
@@ -153,9 +163,9 @@ class Vm {
     this.limit = limit;
     this.first = firstCodePoints(compiledPattern);
     const states = compiledPattern.states.length;
-    this.empty = new Float64Array(compiledPattern.captures.length * 2).fill(
-      UNSET,
-    );
+    this.empty = new Float64Array(
+      Math.max(0, ...compiledPattern.captures.map((names) => names.length)) * 2,
+    ).fill(UNSET);
     this.threads = new Threads(states);
     this.spare = new Threads(states);
     this.visited = new Int32Array(states);
@@ -184,16 +194,19 @@ class Vm {
       : null;
   }
 
-  accepted(): { start: number; end: number; captures: (Span | null)[] } {
-    const { start, end, slots } = this.candidate!;
-    const captures: (Span | null)[] = [];
-    for (let slot = 0; slot < slots.length; slot += 2)
-      captures.push(
-        slots[slot] === UNSET || slots[slot + 1] === UNSET
-          ? null
-          : { start: slots[slot], end: slots[slot + 1] },
-      );
-    return { start, end, captures };
+  accepted(): {
+    rule: number;
+    start: number;
+    end: number;
+    captures: (Span | null)[];
+  } {
+    const { start, end, slots, rule } = this.candidate!;
+    const captures = this.compiledPattern.captures[rule].map((_, index) =>
+      slots[index * 2] === UNSET || slots[index * 2 + 1] === UNSET
+        ? null
+        : { start: slots[index * 2], end: slots[index * 2 + 1] },
+    );
+    return { rule, start, end, captures };
   }
 
   restart(position: number): void {
@@ -251,7 +264,12 @@ class Vm {
     const stamp = ++this.stamp;
     this.failed.mark(at, visited, stamp);
     ready.length = 0;
-    let accepted: { start: number; end: number; slots: Slots } | null = null;
+    let accepted: {
+      start: number;
+      end: number;
+      slots: Slots;
+      rule: number;
+    } | null = null;
 
     const seedCount = seeds.length + (this.candidate === null ? 1 : 0);
     search: for (let seed = 0; seed < seedCount; seed++) {
@@ -274,7 +292,7 @@ class Vm {
         const state = states[index];
         switch (state.kind) {
           case 'accept':
-            accepted = { start, end: at, slots };
+            accepted = { start, end: at, slots, rule: state.rule };
             break search;
           case 'consume':
             ready.push(index, start, slots);
@@ -413,9 +431,9 @@ export class Scanner {
   }
 
   private match(decisions: Decisions): void {
-    const { start, end, captures } = this.vm.accepted();
+    const { rule, start, end, captures } = this.vm.accepted();
     this.decideUpTo(decisions, start);
-    decisions.match(start, end, captures);
+    decisions.match(rule, start, end, captures);
     this.decided = end;
     this.announced = -1;
     this.afterEmptyMatch = start === end;

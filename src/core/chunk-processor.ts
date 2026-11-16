@@ -68,9 +68,9 @@ export function createChunkProcessor<Output>(
     inside(from, to) {
       collector.inside?.(buffer.slice(from, to));
     },
-    match(start, end, spans) {
+    match(rule, start, end, spans) {
       collector.match(
-        matchAt(buffer, start, end, spans, compiledPattern.captures),
+        matchAt(buffer, start, end, spans, compiledPattern.captures[rule]),
       );
       buffer.release(end);
     },
