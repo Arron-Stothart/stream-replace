@@ -5,14 +5,14 @@ import {
   width,
   type Range,
 } from './alphabet.ts';
-import { firstCodePoints, type CompiledPattern } from './compiled-pattern.ts';
+import { firstCodePoints, type CompiledRegexes } from './compiled-regexes.ts';
 
 export interface Span {
   readonly start: number;
   readonly end: number;
 }
 
-export interface Input {
+export interface ReceivedText {
   readonly end: number;
   readonly closed: boolean;
   codePointAt(offset: number): number;
@@ -20,19 +20,13 @@ export interface Input {
 }
 
 export interface ScannedMatch {
-  readonly rule: number;
+  readonly ruleIndex: number;
   readonly start: number;
   readonly end: number;
-  readonly captures: readonly (Span | null)[];
+  readonly captureSpans: readonly (Span | null)[];
 }
 
-export interface DecidedRange {
-  readonly start: number;
-  readonly end: number;
-  readonly matches: readonly ScannedMatch[];
-}
-
-type Status = 'blocked' | 'matched' | 'searching' | 'too-long';
+type Status = 'blocked' | 'matched' | 'searching' | 'over-length';
 
 const END = -1;
 const UNKNOWN = -2;
@@ -133,10 +127,10 @@ class Threads {
 }
 
 class Vm {
-  private readonly compiledPattern: CompiledPattern;
+  private readonly compiledRegexes: CompiledRegexes;
   private readonly first: readonly Range[] | null;
   private readonly empty: Slots;
-  private readonly limit: number;
+  private readonly maxMatchLength: number;
   private threads: Threads;
   private spare: Threads;
   private expanded = false;
@@ -160,13 +154,16 @@ class Vm {
     slots: [] as Slots[],
   };
 
-  constructor(compiledPattern: CompiledPattern, limit: number) {
-    this.compiledPattern = compiledPattern;
-    this.limit = limit;
-    this.first = firstCodePoints(compiledPattern);
-    const states = compiledPattern.states.length;
+  constructor(compiledRegexes: CompiledRegexes, maxMatchLength: number) {
+    this.compiledRegexes = compiledRegexes;
+    this.maxMatchLength = maxMatchLength;
+    this.first = firstCodePoints(compiledRegexes);
+    const states = compiledRegexes.states.length;
     this.empty = new Float64Array(
-      Math.max(0, ...compiledPattern.captures.map((names) => names.length)) * 2,
+      Math.max(
+        0,
+        ...compiledRegexes.captureNames.map((names) => names.length),
+      ) * 2,
     ).fill(UNSET);
     this.threads = new Threads(states);
     this.spare = new Threads(states);
@@ -191,12 +188,13 @@ class Vm {
 
   accepted(): ScannedMatch {
     const { start, end, slots, rule } = this.candidate!;
-    const captures = this.compiledPattern.captures[rule].map((_, index) =>
-      slots[index * 2] === UNSET || slots[index * 2 + 1] === UNSET
-        ? null
-        : { start: slots[index * 2], end: slots[index * 2 + 1] },
+    const captureSpans = this.compiledRegexes.captureNames[rule].map(
+      (_, index) =>
+        slots[index * 2] === UNSET || slots[index * 2 + 1] === UNSET
+          ? null
+          : { start: slots[index * 2], end: slots[index * 2 + 1] },
     );
-    return { rule, start, end, captures };
+    return { ruleIndex: rule, start, end, captureSpans };
   }
 
   restart(position: number): void {
@@ -231,7 +229,7 @@ class Vm {
     else if (next !== UNKNOWN) {
       this.step(next, width);
       if (this.droppedStart >= 0 && this.candidate?.start !== this.droppedStart)
-        return 'too-long';
+        return 'over-length';
     }
     return this.candidate !== null && this.threads.length === 0
       ? 'matched'
@@ -239,7 +237,7 @@ class Vm {
   }
 
   private expand(previous: number | undefined, next: number): boolean {
-    const { states, entry } = this.compiledPattern;
+    const { states, entry } = this.compiledRegexes;
     const { visited, reached, stack, suspected } = this;
     const seeds = this.threads;
     const ready = this.spare;
@@ -344,10 +342,10 @@ class Vm {
   }
 
   private step(symbol: number, width: number): void {
-    const { states } = this.compiledPattern;
+    const { states } = this.compiledRegexes;
     const ready = this.threads;
     const following = this.spare;
-    const oldestAllowed = this.at + width - this.limit;
+    const oldestAllowed = this.at + width - this.maxMatchLength;
     following.length = 0;
     this.droppedStart = -1;
     for (let index = 0; index < ready.length; index++) {
@@ -367,62 +365,58 @@ class Vm {
 }
 
 export class Scanner {
+  firstUndecidedOffset = 0;
   private readonly vm: Vm;
-  private decided = 0;
   private afterEmptyMatch = false;
 
-  constructor(compiledPattern: CompiledPattern, limit: number) {
-    this.vm = new Vm(compiledPattern, limit);
+  constructor(compiledRegexes: CompiledRegexes, maxMatchLength: number) {
+    this.vm = new Vm(compiledRegexes, maxMatchLength);
   }
 
-  run(input: Input): DecidedRange {
+  restart(offset: number): void {
+    this.firstUndecidedOffset = offset;
+    this.afterEmptyMatch = false;
+    this.vm.restart(offset);
+  }
+
+  next(text: ReceivedText): ScannedMatch | null {
     const { vm } = this;
-    const start = this.decided;
-    const matches: ScannedMatch[] = [];
     while (true) {
       if (this.afterEmptyMatch) {
-        if (this.decided === input.end) break;
-        this.resume(input, this.decided);
+        if (this.firstUndecidedOffset === text.end) return null;
+        this.restart(
+          this.firstUndecidedOffset +
+            width(text.codePointAt(this.firstUndecidedOffset)),
+        );
       }
       const at = vm.position;
       const next =
-        at < input.end ? input.codePointAt(at) : input.closed ? END : UNKNOWN;
+        at < text.end ? text.codePointAt(at) : text.closed ? END : UNKNOWN;
       const status = vm.advance(
-        input.codePointBefore(at),
+        text.codePointBefore(at),
         next,
         next < 0 ? 0 : width(next),
       );
       if (status === 'matched') {
-        matches.push(this.match());
-        continue;
+        const match = vm.accepted();
+        this.firstUndecidedOffset = match.end;
+        this.afterEmptyMatch = match.start === match.end;
+        if (!this.afterEmptyMatch) vm.restart(match.end);
+        return match;
       }
-      if (status === 'too-long') {
-        this.resume(input, vm.tooLongStart);
+      if (status === 'over-length') {
+        this.restart(
+          vm.tooLongStart + width(text.codePointAt(vm.tooLongStart)),
+        );
         continue;
       }
       if (status === 'blocked' || next < 0) {
-        this.decideUpTo(vm.earliestLiveStart);
-        break;
+        this.firstUndecidedOffset = Math.max(
+          this.firstUndecidedOffset,
+          vm.earliestLiveStart,
+        );
+        return null;
       }
     }
-    return { start, end: this.decided, matches };
-  }
-
-  private resume(input: Input, from: number): void {
-    this.decideUpTo(from + width(input.codePointAt(from)));
-    this.afterEmptyMatch = false;
-    this.vm.restart(this.decided);
-  }
-
-  private match(): ScannedMatch {
-    const match = this.vm.accepted();
-    this.decided = match.end;
-    this.afterEmptyMatch = match.start === match.end;
-    if (!this.afterEmptyMatch) this.vm.restart(match.end);
-    return match;
-  }
-
-  private decideUpTo(to: number): void {
-    this.decided = Math.max(this.decided, to);
   }
 }

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { compilePattern, literal, mapMatch, template } from 'stream-replace';
+import { compileRules, literal, mapMatch, template } from 'stream-replace';
 
 function random(seed) {
   let state = seed;
@@ -58,7 +58,9 @@ test('streamed replacement agrees with String.prototype.replace', () => {
       for (const { replacement, native: equivalent } of replacements) {
         const expected = input.replace(native, equivalent);
         const label = JSON.stringify({ source, flags, input });
-        const stream = compilePattern(source, flags).replacer(replacement);
+        const stream = compileRules([new RegExp(source, `u${flags}`)]).replacer(
+          replacement,
+        );
         let output = '';
         for (let start = 0; start < input.length; ) {
           const end = start + 1 + next(3);

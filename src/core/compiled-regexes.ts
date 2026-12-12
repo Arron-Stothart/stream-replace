@@ -45,27 +45,29 @@ type State =
   | { readonly kind: 'accept'; readonly rule: number }
   | { readonly kind: 'choose'; readonly successors: readonly number[] };
 
-export interface CompiledPattern {
+export interface CompiledRegexes {
   readonly entry: number;
   readonly states: readonly State[];
-  readonly captures: readonly (readonly (string | null)[])[];
+  readonly captureNames: readonly (readonly (string | null)[])[];
 }
 
-export function compile(rules: readonly Expression[]): CompiledPattern {
-  return trackProgress(program(rules));
+export function compileRegexes(
+  expressions: readonly Expression[],
+): CompiledRegexes {
+  return trackProgress(program(expressions));
 }
 
 export function firstCodePoints(
-  compiledPattern: CompiledPattern,
+  compiledRegexes: CompiledRegexes,
 ): readonly Range[] | null {
   const ranges: Range[] = [];
   const seen = new Set<number>();
-  const pending = [compiledPattern.entry];
+  const pending = [compiledRegexes.entry];
   while (pending.length > 0) {
     const index = pending.pop()!;
     if (seen.has(index)) continue;
     seen.add(index);
-    const state = compiledPattern.states[index];
+    const state = compiledRegexes.states[index];
     switch (state.kind) {
       case 'accept':
       case 'assert':
@@ -83,6 +85,36 @@ export function firstCodePoints(
     }
   }
   return normalize(ranges);
+}
+
+export function rulesMatchingEmptyText(
+  compiledRegexes: CompiledRegexes,
+): ReadonlySet<number> {
+  const rules = new Set<number>();
+  const seen = new Set<number>();
+  const pending = [compiledRegexes.entry];
+  while (pending.length > 0) {
+    const index = pending.pop()!;
+    if (seen.has(index)) continue;
+    seen.add(index);
+    const state = compiledRegexes.states[index];
+    switch (state.kind) {
+      case 'accept':
+        rules.add(state.rule);
+        break;
+      case 'consume':
+        break;
+      case 'assert':
+      case 'save':
+      case 'reset':
+        pending.push(state.next);
+        break;
+      case 'choose':
+        for (const successor of state.successors) pending.push(successor);
+        break;
+    }
+  }
+  return rules;
 }
 
 function capturesIn(root: Expression): Map<number, string | null> {
@@ -282,7 +314,7 @@ function observesProgress(program: Program): boolean[] {
   return result;
 }
 
-function trackProgress(program: Program): CompiledPattern {
+function trackProgress(program: Program): CompiledRegexes {
   const observed = observesProgress(program);
   const base: number[] = [];
   let count = 0;
@@ -331,6 +363,6 @@ function trackProgress(program: Program): CompiledPattern {
   return {
     entry: state(program.entry, false),
     states,
-    captures: program.captures,
+    captureNames: program.captures,
   };
 }

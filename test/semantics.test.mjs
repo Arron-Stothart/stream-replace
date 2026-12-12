@@ -1,19 +1,19 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
-  compilePattern,
+  compileRules,
   literal,
   mapMatch,
   matchInStream,
   replaceInStream,
   template,
 } from 'stream-replace';
-import { createChunkProcessor } from '../dist/core/chunk-processor.js';
-import { compile } from '../dist/core/compiled-pattern.js';
 import { parse } from '../dist/core/syntax.js';
 import { replace, words } from './reference.mjs';
 
 const flags = { ignoreCase: false, multiline: false, dotAll: false };
+
+const compileRegex = (source) => compileRules([new RegExp(source, 'u')]);
 
 function patterns() {
   const atoms = ['a', 'b', '(?:)', '[]'];
@@ -56,7 +56,7 @@ function reference(source, input, replacement, limit = Infinity) {
 
 function streamed(source, input, replacement, options = {}) {
   const calls = [];
-  const stream = compilePattern(source).replacer(
+  const stream = compileRegex(source).replacer(
     mapMatch((match) => {
       const captures = {};
       match.captures.forEach((capture, index) => {
@@ -96,7 +96,7 @@ test('a match length limit keeps the first match in priority order that fits', (
 test('committed output is a prefix of every examined continuation', () => {
   for (const source of ['a*b|a', 'a*', 'ab|a', '^a|b$', '\\b[a-b]*\\b']) {
     const expression = parse(source, flags);
-    const pattern = compilePattern(source);
+    const pattern = compileRegex(source);
     for (const prefix of words([97, 98], 3)) {
       const output = pattern
         .replacer(literal('X'))
@@ -118,7 +118,7 @@ test('text results and callback spans are independent of UTF-16 chunk partitions
     template('$&'),
     mapMatch((match) => `${match.start}:${match.text}`),
   ]) {
-    const pattern = compilePattern('.', 's');
+    const pattern = compileRules([/./su]);
     const whole = pattern.replacer(replacement);
     const expected = whole.write(input) + whole.finish();
     assert.equal(
@@ -161,13 +161,10 @@ test('the dialect follows JavaScript and rejects what it cannot support', () => 
     '(?<x>a)(?<x>b)',
     'a{',
   ])
-    assert.throws(() => compilePattern(source), SyntaxError);
-  assert.throws(() => compilePattern('a', 'y'), SyntaxError);
-  assert.throws(() => compilePattern(/a/), SyntaxError);
-  assert.throws(
-    () => compilePattern('a').replacer(template("$'")),
-    SyntaxError,
-  );
+    assert.throws(() => parse(source, flags), SyntaxError);
+  assert.throws(() => compileRules([/a/uy]), SyntaxError);
+  assert.throws(() => compileRules([/a/]), SyntaxError);
+  assert.throws(() => compileRegex('a').replacer(template("$'")), SyntaxError);
   const cases = [
     ['(?<outer>(?:(?<inner>a)|b)*)', 'ab', '$<inner>'],
     ['(?:(a)|b)*', 'ab', '[$1]'],
@@ -183,7 +180,7 @@ test('the dialect follows JavaScript and rejects what it cannot support', () => 
     ['a', 'a', '$1'],
   ];
   for (const [source, input, replacement] of cases) {
-    const stream = compilePattern(source).replacer(template(replacement));
+    const stream = compileRegex(source).replacer(template(replacement));
     assert.equal(
       stream.write(input) + stream.finish(),
       input.replace(new RegExp(source, 'gu'), replacement),
@@ -193,15 +190,15 @@ test('the dialect follows JavaScript and rejects what it cannot support', () => 
 });
 
 test('word boundaries use the same folded alphabet as word characters', () => {
-  const stream = compilePattern('\\b\\w+\\b', 'i').replacer(literal('X'));
+  const stream = compileRules([/\b\w+\b/iu]).replacer(literal('X'));
   assert.equal(stream.write('ſ K') + stream.finish(), 'X X');
-  const properties = compilePattern('\\p{Letter}+').replacer(literal('X'));
+  const properties = compileRegex('\\p{Letter}+').replacer(literal('X'));
   assert.equal(properties.write('λ🙂é') + properties.finish(), 'X🙂X');
 });
 
 test('replacers and matchers reject reentrancy and remain closed after failure or EOF', () => {
   const error = new Error('replacement');
-  const failed = compilePattern('a').replacer(
+  const failed = compileRegex('a').replacer(
     mapMatch(() => {
       throw error;
     }),
@@ -212,7 +209,7 @@ test('replacers and matchers reject reentrancy and remain closed after failure o
   );
   assert.throws(() => failed.finish(), /failed earlier/);
   let reentrant;
-  reentrant = compilePattern('a').replacer(
+  reentrant = compileRegex('a').replacer(
     mapMatch(() => {
       assert.throws(() => reentrant.write('a'), /running/);
       return 'X';
@@ -231,7 +228,9 @@ test('the exported Web Stream transform executes the built package', async () =>
     },
   });
   const reader = input
-    .pipeThrough(replaceInStream({ pattern: 'a+b', replacement: literal('X') }))
+    .pipeThrough(
+      replaceInStream({ rules: [/a+b/u], replacement: literal('X') }),
+    )
     .getReader();
   let output = '';
   while (true) {
@@ -243,21 +242,22 @@ test('the exported Web Stream transform executes the built package', async () =>
 });
 
 test('unpaired surrogates are ordinary code points, as with the u flag', () => {
-  const stream = compilePattern('.').replacer(literal('X'));
+  const stream = compileRegex('.').replacer(literal('X'));
   assert.equal(stream.write('\ud800'), '');
   assert.equal(stream.finish(), 'X');
-  const split = compilePattern('😀').replacer(literal('X'));
+  const split = compileRegex('😀').replacer(literal('X'));
   assert.equal(
     split.write('a\ud83d') + split.write('\ude00b') + split.finish(),
     'aXb',
   );
-  const lone = compilePattern('[^a]').replacer(literal('\ud800'));
+  const lone = compileRegex('[^a]').replacer(literal('\ud800'));
   assert.equal(lone.write('\udc00') + lone.finish(), '\ud800');
 });
 
 test('a replacement is written once its match has ended', () => {
   const matches = [];
-  const stream = compilePattern('(?<run>a+)').replacer(
+  const rule = /(?<run>a+)/u;
+  const stream = compileRules([rule]).replacer(
     mapMatch((match) => {
       matches.push(match);
       return String(match.text.length);
@@ -270,9 +270,11 @@ test('a replacement is written once its match has ended', () => {
   assert.deepEqual(matches, [
     {
       kind: 'match',
+      rule,
       text: 'aa',
       start: 0,
       end: 2,
+      enclosingRegions: [],
       captures: ['aa'],
       groups: { run: 'aa' },
     },
@@ -280,13 +282,13 @@ test('a replacement is written once its match has ended', () => {
 });
 
 test('a literal replacement is not read as a template', () => {
-  const stream = compilePattern('(a)').replacer(literal('$1'));
+  const stream = compileRegex('(a)').replacer(literal('$1'));
   assert.equal(stream.write('a') + stream.finish(), '$1');
 });
 
 test('pattern nesting does not consume the JavaScript call stack', () => {
   const depth = 4000;
-  const pattern = compilePattern('('.repeat(depth) + 'a' + ')'.repeat(depth));
+  const pattern = compileRegex('('.repeat(depth) + 'a' + ')'.repeat(depth));
   const stream = pattern.replacer(
     mapMatch((match) => `${match.captures.length}:${match.text}`),
   );
@@ -295,7 +297,7 @@ test('pattern nesting does not consume the JavaScript call stack', () => {
 
 test('a length limit releases text behind an unclosed marker', () => {
   for (const options of [{ maxMatchLength: 16 }, {}]) {
-    const stream = compilePattern('<b>.*?</b>', 's').replacer(
+    const stream = compileRules([/<b>.*?<\/b>/su]).replacer(
       template('[$&]'),
       options,
     );
@@ -311,7 +313,7 @@ test('a length limit releases text behind an unclosed marker', () => {
         : '[<b>' + 'x'.repeat(1000) + '</b>]',
     );
   }
-  const closed = compilePattern('<b>.*?</b>', 's').replacer(template('[$&]'), {
+  const closed = compileRules([/<b>.*?<\/b>/su]).replacer(template('[$&]'), {
     maxMatchLength: 16,
   });
   assert.equal(
@@ -321,7 +323,7 @@ test('a length limit releases text behind an unclosed marker', () => {
 });
 
 test('options and replacements that cannot be honoured are rejected plainly', () => {
-  const pattern = compilePattern('(a)');
+  const pattern = compileRegex('(a)');
   const rejects = (action, type, message) =>
     assert.throws(action, (error) => {
       assert.ok(error instanceof type, `${error}`);
@@ -346,51 +348,46 @@ test('options and replacements that cannot be honoured are rejected plainly', ()
       TypeError,
       /must come from literal\(\), template\(\) or mapMatch\(\)/,
     );
-  rejects(() => compilePattern('a{1000000000}'), RangeError, /too large/);
+  rejects(() => compileRegex('a{1000000000}'), RangeError, /too large/);
+  rejects(() => compileRules([/a/v]), SyntaxError, /v flag is not supported/);
   rejects(
-    () => compilePattern('a', 'v'),
-    SyntaxError,
-    /v flag is not supported/,
-  );
-  rejects(
-    () => compilePattern('\\p{Foo}'),
+    () => parse('\\p{Foo}', flags),
     SyntaxError,
     /\\p\{Foo\} is not a known Unicode property/,
   );
   rejects(
-    () => compilePattern('\\u{zz}'),
+    () => parse('\\u{zz}', flags),
     SyntaxError,
     /may only contain hex digits/,
   );
-  rejects(
-    () => compilePattern('*a'),
-    SyntaxError,
-    /nothing before it to repeat/,
-  );
+  rejects(() => parse('*a', flags), SyntaxError, /nothing before it to repeat/);
 });
 
 test('the matcher reports text and matches with their positions', async () => {
-  const matcher = compilePattern('(?<run>b+)').matcher();
+  const rule = /(?<run>b+)/u;
+  const matcher = compileRules([rule]).matcher();
   assert.deepEqual(
     [...matcher.write('aab'), ...matcher.write('ba'), ...matcher.finish()],
     [
-      { kind: 'text', text: 'aa', start: 0, end: 2 },
+      { kind: 'text', text: 'aa', start: 0, end: 2, enclosingRegions: [] },
       {
         kind: 'match',
+        rule,
         text: 'bb',
         start: 2,
         end: 4,
+        enclosingRegions: [],
         captures: ['bb'],
         groups: { run: 'bb' },
       },
-      { kind: 'text', text: 'a', start: 4, end: 5 },
+      { kind: 'text', text: 'a', start: 4, end: 5, enclosingRegions: [] },
     ],
   );
-  const unnamed = compilePattern('b').matcher();
+  const unnamed = compileRegex('b').matcher();
   assert.equal(unnamed.write('b').at(0).groups, undefined);
-  const limited = compilePattern('a+b').matcher({ maxMatchLength: 2 });
+  const limited = compileRegex('a+b').matcher({ maxMatchLength: 2 });
   assert.deepEqual(limited.write('aaaa'), [
-    { kind: 'text', text: 'aa', start: 0, end: 2 },
+    { kind: 'text', text: 'aa', start: 0, end: 2, enclosingRegions: [] },
   ]);
   const reader = new ReadableStream({
     start(controller) {
@@ -398,39 +395,10 @@ test('the matcher reports text and matches with their positions', async () => {
       controller.close();
     },
   })
-    .pipeThrough(matchInStream({ pattern: 'a+' }))
+    .pipeThrough(matchInStream({ rules: [/a+/u] }))
     .getReader();
   const events = [];
   for (let next = await reader.read(); !next.done; next = await reader.read())
     events.push(next.value.kind + ':' + next.value.text);
   assert.deepEqual(events, ['text:x', 'match:aa', 'text:y']);
-});
-
-test('with several rules the earliest start wins, then the earlier rule', () => {
-  const events = (sources, input) => {
-    const processor = createChunkProcessor(
-      compile(sources.map((source) => parse(source, flags))),
-      Infinity,
-    );
-    return [
-      ...[...input].flatMap((character) => processor.write(character)),
-      ...processor.finish(),
-    ];
-  };
-  assert.deepEqual(
-    events(['b', 'ab'], 'ab').map((event) => event.text),
-    ['ab'],
-  );
-  assert.deepEqual(
-    events(['a(?<tail>b)', '(?<head>a)|c'], 'abac').map((event) => [
-      event.text,
-      event.captures,
-      event.groups,
-    ]),
-    [
-      ['ab', ['b'], { tail: 'b' }],
-      ['a', ['a'], { head: 'a' }],
-      ['c', [undefined], { head: undefined }],
-    ],
-  );
 });

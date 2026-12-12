@@ -1,68 +1,85 @@
-import { compile } from './core/compiled-pattern.ts';
 import {
-  createChunkProcessor,
-  type StreamEvent,
-} from './core/chunk-processor.ts';
-import { parse, type Flags } from './core/syntax.ts';
-import { matchReplacer, type Replacement } from './replacement.ts';
+  compileRuleList,
+  type CompiledRuleList,
+  type ParsedRule,
+} from './core/compiled-rule-list.ts';
+import { StreamMatcher } from './core/stream-matcher.ts';
+import { literalExpression, parse, type Expression } from './core/syntax.ts';
+import {
+  compileReplacement,
+  renderReplacements,
+  type Replacement,
+} from './replacement.ts';
+import type {
+  ChunkTransform,
+  Matcher,
+  MatchRule,
+  Region,
+  Replacer,
+  Rule,
+} from './types.ts';
 
 export interface MatchOptions {
   readonly maxMatchLength?: number;
 }
 
-export interface ChunkTransform<Output> {
-  write(chunk: string): Output;
-  finish(): Output;
-}
-
-export type Replacer = ChunkTransform<string>;
-
-export type Matcher = ChunkTransform<StreamEvent[]>;
-
-export interface Pattern {
-  readonly source: string;
-  readonly flags: string;
-  matcher(options?: MatchOptions): Matcher;
-  replacer(replacement: Replacement, options?: MatchOptions): Replacer;
-}
-
-function readSource(
-  pattern: string | RegExp,
-  flags: string | undefined,
-): { source: string; flags: string; settings: Flags } {
-  if (pattern instanceof RegExp) {
-    if (flags !== undefined)
-      throw new TypeError(
-        'Flags can only be passed with a string pattern. A RegExp already has its own flags.',
-      );
-    if (!pattern.unicode && !pattern.flags.includes('v'))
-      throw new SyntaxError(
-        'A RegExp pattern needs the u flag, for example /abc/u.',
-      );
-  }
-  const source = pattern instanceof RegExp ? pattern.source : pattern;
-  const given = (pattern instanceof RegExp ? pattern.flags : flags) ?? '';
-  if (given.includes('v'))
+function regExpExpression(regExp: RegExp): Expression {
+  if (regExp.flags.includes('v'))
     throw new SyntaxError(
       'The v flag is not supported. Use the u flag instead.',
     );
-  if (/[^dgimsu]/.test(given) || new Set(given).size !== given.length)
+  if (!regExp.unicode)
     throw new SyntaxError(
-      `"${given}" has an unknown or repeated flag. Use only d, g, i, m, s and u, each once.`,
+      'A RegExp rule needs the u flag, for example /abc/u.',
     );
-  const canonical = [...'ims'].filter((flag) => given.includes(flag)).join('');
+  if (regExp.sticky) throw new SyntaxError('The y flag is not supported.');
+  return parse(regExp.source, {
+    ignoreCase: regExp.ignoreCase,
+    multiline: regExp.multiline,
+    dotAll: regExp.dotAll,
+  });
+}
+
+const isMatchRule = (value: unknown): value is MatchRule =>
+  typeof value === 'string' || value instanceof RegExp;
+
+const expression = (rule: MatchRule): Expression =>
+  typeof rule === 'string' ? literalExpression(rule) : regExpExpression(rule);
+
+function parsedRule(rule: Rule): ParsedRule<MatchRule, Region> {
+  if (isMatchRule(rule))
+    return { kind: 'match', rule, expression: expression(rule) };
+  const isRegion =
+    rule !== null &&
+    typeof rule === 'object' &&
+    isMatchRule(rule.open) &&
+    isMatchRule(rule.close) &&
+    (rule.rules === undefined || Array.isArray(rule.rules));
+  if (!isRegion)
+    throw new TypeError(
+      'A rule must be a string, a RegExp, or a region whose open and close are each a string or a RegExp.',
+    );
   return {
-    source,
-    flags: `${canonical}u`,
-    settings: {
-      ignoreCase: given.includes('i'),
-      multiline: given.includes('m'),
-      dotAll: given.includes('s'),
-    },
+    kind: 'region',
+    rule,
+    open: expression(rule.open),
+    close: expression(rule.close),
+    rules: (rule.rules ?? []).map(parsedRule),
   };
 }
 
-function checked<Output>(
+function validatedMaxMatchLength({
+  maxMatchLength = Infinity,
+}: MatchOptions): number {
+  const isValid =
+    maxMatchLength === Infinity ||
+    (Number.isSafeInteger(maxMatchLength) && maxMatchLength >= 0);
+  if (!isValid)
+    throw new RangeError('maxMatchLength must be a whole number, 0 or more.');
+  return maxMatchLength;
+}
+
+function withCallOrderChecks<Output>(
   inner: ChunkTransform<Output>,
 ): ChunkTransform<Output> {
   let status: 'ready' | 'running' | 'finished' | 'failed' = 'ready';
@@ -96,40 +113,38 @@ function checked<Output>(
   };
 }
 
-function limitOf({ maxMatchLength = Infinity }: MatchOptions): number {
-  if (
-    maxMatchLength !== Infinity &&
-    !(Number.isSafeInteger(maxMatchLength) && maxMatchLength >= 0)
-  )
-    throw new RangeError('maxMatchLength must be a whole number, 0 or more.');
-  return maxMatchLength;
-}
+export class CompiledRules {
+  private readonly compiledRuleList: CompiledRuleList<MatchRule, Region>;
 
-export function compilePattern(
-  pattern: string | RegExp,
-  flags?: string,
-): Pattern {
-  const { source, flags: canonical, settings } = readSource(pattern, flags);
-  const compiledPattern = compile([parse(source, settings)]);
+  constructor(rules: readonly Rule[]) {
+    if (!Array.isArray(rules))
+      throw new TypeError('compileRules() expects a list of rules.');
+    this.compiledRuleList = compileRuleList(rules.map(parsedRule));
+  }
 
-  function replacer(
-    replacement: Replacement,
-    options: MatchOptions = {},
-  ): Replacer {
-    const replaceMatches = matchReplacer(
-      replacement,
-      compiledPattern.captures[0],
-    );
-    const processor = createChunkProcessor(compiledPattern, limitOf(options));
-    return checked({
-      write: (chunk) => replaceMatches(processor.write(chunk)),
-      finish: () => replaceMatches(processor.finish()),
+  matcher(options: MatchOptions = {}): Matcher {
+    return withCallOrderChecks(this.streamMatcher(options));
+  }
+
+  replacer(replacement: Replacement, options: MatchOptions = {}): Replacer {
+    const replacementText = compileReplacement(replacement);
+    const matcher = this.streamMatcher(options);
+    return withCallOrderChecks({
+      write: (chunk) =>
+        renderReplacements(matcher.write(chunk), replacementText),
+      finish: () => renderReplacements(matcher.finish(), replacementText),
     });
   }
 
-  function matcher(options: MatchOptions = {}): Matcher {
-    return checked(createChunkProcessor(compiledPattern, limitOf(options)));
+  private streamMatcher(
+    options: MatchOptions,
+  ): StreamMatcher<MatchRule, Region> {
+    return new StreamMatcher(
+      this.compiledRuleList,
+      validatedMaxMatchLength(options),
+    );
   }
-
-  return { source, flags: canonical, matcher, replacer };
 }
+
+export const compileRules = (rules: readonly Rule[]): CompiledRules =>
+  new CompiledRules(rules);

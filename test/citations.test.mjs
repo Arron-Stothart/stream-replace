@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { compilePattern, mapMatch } from 'stream-replace';
+import { compileRules, mapMatch } from 'stream-replace';
 import { passages } from './citation-response.mjs';
 
 test('streamed citations resolve sources and line locators without leaking partial markers', () => {
@@ -9,10 +9,13 @@ test('streamed citations resolve sources and line locators without leaking parti
     ['turn1url0', { title: 'Policy', url: 'https://example.org/policy' }],
   ]);
   const sourceId = String.raw`turn\d+(?:file|block|url)\d+`;
-  const pattern = compilePattern(
-    `\uE200cite\uE202(?<sources>${sourceId}(?:\uE202${sourceId})*)` +
-      String.raw`(?:\uE202(?<lines>L\d+(?:-L\d+)?))?\uE201`,
-  );
+  const pattern = compileRules([
+    new RegExp(
+      `\uE200cite\uE202(?<sources>${sourceId}(?:\uE202${sourceId})*)` +
+        String.raw`(?:\uE202(?<lines>L\d+(?:-L\d+)?))?\uE201`,
+      'u',
+    ),
+  ]);
   const rendered = [];
   const replacement = mapMatch((match) => {
     rendered.push(match.text);

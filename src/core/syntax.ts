@@ -34,6 +34,16 @@ export type Expression =
       readonly body: Expression;
     };
 
+export function literalExpression(text: string): Expression {
+  return {
+    kind: 'sequence',
+    parts: Array.from(text, (character) => {
+      const codePoint = character.codePointAt(0)!;
+      return { kind: 'chars', ranges: [[codePoint, codePoint]] };
+    }),
+  };
+}
+
 export interface Flags {
   readonly ignoreCase: boolean;
   readonly multiline: boolean;

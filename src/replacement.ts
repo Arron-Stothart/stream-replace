@@ -1,4 +1,4 @@
-import type { MatchEvent, StreamEvent } from './core/chunk-processor.ts';
+import type { MatchEvent, StreamEvent } from './types.ts';
 
 export type Replacement =
   | { readonly kind: 'literal'; readonly value: string }
@@ -22,85 +22,68 @@ export const mapMatch = (
   apply,
 });
 
-type Part =
-  | string
-  | { readonly kind: 'match' }
-  | { readonly kind: 'group'; readonly index: number };
+type ReplacementText = (match: MatchEvent) => string;
 
-const references = /(\$(?:[$&`']|\d\d?))/;
-const namedReferences = /(\$(?:[$&`']|\d\d?|<[^>]*>))/;
+const references = /(\$(?:[$&`']|\d\d?|<[^>]*>))/;
+const referencesWithoutNames = /(\$(?:[$&`']|\d\d?))/;
 
-class Template {
-  private readonly parts: readonly Part[];
-
-  constructor(source: string, names: readonly (string | null)[]) {
-    const named = names.some((name) => name !== null);
-    const resolve = (token: string): readonly Part[] => {
-      const body = token.slice(1);
-      if (body === '$') return ['$'];
-      if (body === '&') return [{ kind: 'match' }];
-      if (body === '`' || body === "'")
-        throw new SyntaxError(
-          `$${body} is not supported, because it needs text from outside the match.`,
-        );
-      if (body.startsWith('<')) {
-        const index = names.indexOf(body.slice(1, -1));
-        return index < 0 ? [] : [{ kind: 'group', index }];
-      }
-      const digits =
-        body.length === 2 && Number(body) > names.length ? body[0] : body;
-      const rest = body.slice(digits.length);
-      const index = Number(digits);
-      return index >= 1 && index <= names.length
-        ? [{ kind: 'group', index: index - 1 }, rest]
-        : [`$${digits}`, rest];
-    };
-    this.parts = source
-      .split(named ? namedReferences : references)
-      .flatMap((piece, index) => (index % 2 === 0 ? [piece] : resolve(piece)));
-  }
-
-  render(match: MatchEvent): string {
-    return this.parts
-      .map((part) =>
-        typeof part === 'string'
-          ? part
-          : part.kind === 'match'
-            ? match.text
-            : (match.captures[part.index] ?? ''),
-      )
-      .join('');
+function referenceText(reference: string): ReplacementText {
+  const body = reference.slice(1);
+  switch (body[0]) {
+    case '$':
+      return () => '$';
+    case '&':
+      return (match) => match.text;
+    case '`':
+    case "'":
+      throw new SyntaxError(
+        `$${body} is not supported, because it needs text from outside the match.`,
+      );
+    case '<': {
+      const name = body.slice(1, -1);
+      const withoutNamedGroups = templateText(body, referencesWithoutNames);
+      return (match) => {
+        if (match.groups === undefined) return `$${withoutNamedGroups(match)}`;
+        return Object.hasOwn(match.groups, name)
+          ? (match.groups[name] ?? '')
+          : '';
+      };
+    }
+    default:
+      return ({ captures }) => {
+        const digits =
+          body.length === 2 && Number(body) > captures.length ? body[0] : body;
+        const rest = body.slice(digits.length);
+        const number = Number(digits);
+        return number >= 1 && number <= captures.length
+          ? (captures[number - 1] ?? '') + rest
+          : `$${digits}${rest}`;
+      };
   }
 }
 
-export function matchReplacer(
-  replacement: Replacement,
-  captureNames: readonly (string | null)[],
-): (events: readonly StreamEvent[]) => string {
-  const replacementText = replacementTextFunction(replacement, captureNames);
-  return (events) =>
-    events
-      .map((event) =>
-        event.kind === 'text' ? event.text : replacementText(event),
-      )
-      .join('');
+function templateText(
+  source: string,
+  referencePattern: RegExp,
+): ReplacementText {
+  const parts = source
+    .split(referencePattern)
+    .map((piece, index) =>
+      index % 2 === 0 ? () => piece : referenceText(piece),
+    );
+  return (match) => parts.map((part) => part(match)).join('');
 }
 
-function replacementTextFunction(
-  replacement: Replacement,
-  captureNames: readonly (string | null)[],
-): (match: MatchEvent) => string {
+export function compileReplacement(replacement: Replacement): ReplacementText {
   switch (replacement?.kind) {
     case 'literal': {
       const { value } = replacement;
       if (typeof value !== 'string') break;
       return () => value;
     }
-    case 'template': {
+    case 'template':
       if (typeof replacement.source !== 'string') break;
-      const template = new Template(replacement.source, captureNames);
-      return (match) => template.render(match);
-    }
+      return templateText(replacement.source, references);
     case 'map': {
       const { apply } = replacement;
       if (typeof apply !== 'function') break;
@@ -117,4 +100,15 @@ function replacementTextFunction(
   throw new TypeError(
     'The replacement must come from literal(), template() or mapMatch().',
   );
+}
+
+export function renderReplacements(
+  events: readonly StreamEvent[],
+  replacementText: ReplacementText,
+): string {
+  return events
+    .map((event) =>
+      event.kind === 'match' ? replacementText(event) : event.text,
+    )
+    .join('');
 }
