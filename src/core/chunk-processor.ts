@@ -1,13 +1,16 @@
 import type { CompiledPattern } from './compiled-pattern.ts';
-import { Scanner, type Decisions, type Span } from './matching.ts';
+import { Scanner, type ScannedMatch } from './matching.ts';
 import { TextBuffer } from './text.ts';
 
-export interface ChunkProcessor<Output> {
-  write(chunk: string): Output;
-  finish(): Output;
+export interface TextEvent {
+  readonly kind: 'text';
+  readonly text: string;
+  readonly start: number;
+  readonly end: number;
 }
 
-export interface Match {
+export interface MatchEvent {
+  readonly kind: 'match';
   readonly text: string;
   readonly start: number;
   readonly end: number;
@@ -15,70 +18,63 @@ export interface Match {
   readonly groups: Readonly<Record<string, string | undefined>> | undefined;
 }
 
-export type Segment =
-  | {
-      readonly kind: 'text';
-      readonly text: string;
-      readonly start: number;
-      readonly end: number;
-    }
-  | ({ readonly kind: 'match' } & Match);
+export type StreamEvent = TextEvent | MatchEvent;
 
-export interface Collector<Output> {
-  text(text: string, start: number): void;
-  inside?(text: string): void;
-  match(match: Match): void;
-  take(): Output;
+export interface ChunkProcessor {
+  write(chunk: string): StreamEvent[];
+  finish(): StreamEvent[];
 }
 
-function matchAt(
-  buffer: TextBuffer,
-  start: number,
-  end: number,
-  spans: readonly (Span | null)[],
-  names: readonly (string | null)[],
-): Match {
-  const captures = spans.map((span) =>
-    span === null ? undefined : buffer.slice(span.start, span.end),
-  );
-  const named = names.flatMap((name, index) =>
-    name === null ? [] : [[name, captures[index]] as const],
-  );
-  return {
+export function createChunkProcessor(
+  compiledPattern: CompiledPattern,
+  limit: number,
+): ChunkProcessor {
+  const buffer = new TextBuffer();
+  const scanner = new Scanner(compiledPattern, limit);
+
+  const textEvent = (start: number, end: number): TextEvent => ({
+    kind: 'text',
     text: buffer.slice(start, end),
     start,
     end,
-    captures,
-    groups: named.length === 0 ? undefined : Object.fromEntries(named),
-  };
-}
+  });
 
-export function createChunkProcessor<Output>(
-  compiledPattern: CompiledPattern,
-  limit: number,
-  collector: Collector<Output>,
-): ChunkProcessor<Output> {
-  const buffer = new TextBuffer();
-  const scanner = new Scanner(compiledPattern, limit);
-  const decisions: Decisions = {
-    outside(from, to) {
-      collector.text(buffer.slice(from, to), from);
-      buffer.release(to);
-    },
-    inside(from, to) {
-      collector.inside?.(buffer.slice(from, to));
-    },
-    match(rule, start, end, spans) {
-      collector.match(
-        matchAt(buffer, start, end, spans, compiledPattern.captures[rule]),
-      );
-      buffer.release(end);
-    },
-  };
-  const run = (): Output => {
-    scanner.run(buffer, decisions);
-    return collector.take();
-  };
+  function matchEvent({
+    rule,
+    start,
+    end,
+    captures,
+  }: ScannedMatch): MatchEvent {
+    const captured = captures.map((span) =>
+      span === null ? undefined : buffer.slice(span.start, span.end),
+    );
+    const named = compiledPattern.captures[rule].flatMap((name, index) =>
+      name === null ? [] : [[name, captured[index]] as const],
+    );
+    return {
+      kind: 'match',
+      text: buffer.slice(start, end),
+      start,
+      end,
+      captures: captured,
+      groups: named.length === 0 ? undefined : Object.fromEntries(named),
+    };
+  }
+
+  function run(): StreamEvent[] {
+    const { start, end, matches } = scanner.run(buffer);
+    const events: StreamEvent[] = [];
+    let from = start;
+    for (const match of matches) {
+      if (from < match.start) events.push(textEvent(from, match.start));
+      events.push(matchEvent(match));
+      from = match.end;
+    }
+    if (from < end) events.push(textEvent(from, end));
+    buffer.release(end);
+    return events;
+  }
+
   return {
     write(chunk) {
       buffer.append(chunk);
@@ -88,22 +84,5 @@ export function createChunkProcessor<Output>(
       buffer.close();
       return run();
     },
-  };
-}
-
-export function segments(): Collector<Segment[]> {
-  const output: Segment[] = [];
-  return {
-    text(text, start) {
-      const last = output.at(-1);
-      const end = start + text.length;
-      if (last?.kind === 'text' && last.end === start)
-        output[output.length - 1] = { ...last, text: last.text + text, end };
-      else output.push({ kind: 'text', text, start, end });
-    },
-    match(match) {
-      output.push({ kind: 'match', ...match });
-    },
-    take: () => output.splice(0),
   };
 }

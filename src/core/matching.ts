@@ -19,15 +19,17 @@ export interface Input {
   codePointBefore(offset: number): number | undefined;
 }
 
-export interface Decisions {
-  outside(from: number, to: number): void;
-  inside(from: number, to: number): void;
-  match(
-    rule: number,
-    start: number,
-    end: number,
-    captures: readonly (Span | null)[],
-  ): void;
+export interface ScannedMatch {
+  readonly rule: number;
+  readonly start: number;
+  readonly end: number;
+  readonly captures: readonly (Span | null)[];
+}
+
+export interface DecidedRange {
+  readonly start: number;
+  readonly end: number;
+  readonly matches: readonly ScannedMatch[];
 }
 
 type Status = 'blocked' | 'matched' | 'searching' | 'too-long';
@@ -187,19 +189,7 @@ class Vm {
     return this.candidate?.start ?? this.at;
   }
 
-  get certainEnd(): number | null {
-    const candidate = this.candidate;
-    return candidate !== null && this.earliestLiveStart === candidate.start
-      ? candidate.end
-      : null;
-  }
-
-  accepted(): {
-    rule: number;
-    start: number;
-    end: number;
-    captures: (Span | null)[];
-  } {
+  accepted(): ScannedMatch {
     const { start, end, slots, rule } = this.candidate!;
     const captures = this.compiledPattern.captures[rule].map((_, index) =>
       slots[index * 2] === UNSET || slots[index * 2 + 1] === UNSET
@@ -379,19 +369,20 @@ class Vm {
 export class Scanner {
   private readonly vm: Vm;
   private decided = 0;
-  private announced = -1;
   private afterEmptyMatch = false;
 
   constructor(compiledPattern: CompiledPattern, limit: number) {
     this.vm = new Vm(compiledPattern, limit);
   }
 
-  run(input: Input, decisions: Decisions): void {
+  run(input: Input): DecidedRange {
     const { vm } = this;
+    const start = this.decided;
+    const matches: ScannedMatch[] = [];
     while (true) {
       if (this.afterEmptyMatch) {
-        if (this.decided === input.end) return;
-        this.resume(input, decisions, this.decided);
+        if (this.decided === input.end) break;
+        this.resume(input, this.decided);
       }
       const at = vm.position;
       const next =
@@ -402,47 +393,36 @@ export class Scanner {
         next < 0 ? 0 : width(next),
       );
       if (status === 'matched') {
-        this.match(decisions);
+        matches.push(this.match());
         continue;
       }
       if (status === 'too-long') {
-        this.resume(input, decisions, vm.tooLongStart);
+        this.resume(input, vm.tooLongStart);
         continue;
       }
-      const certain = status === 'searching' ? vm.certainEnd : null;
-      if (certain !== null && certain > this.announced) {
-        const start = vm.earliestLiveStart;
-        this.decideUpTo(decisions, start);
-        decisions.inside(Math.max(this.announced, start), certain);
-        this.announced = certain;
-      }
       if (status === 'blocked' || next < 0) {
-        this.decideUpTo(decisions, vm.earliestLiveStart);
-        return;
+        this.decideUpTo(vm.earliestLiveStart);
+        break;
       }
     }
+    return { start, end: this.decided, matches };
   }
 
-  private resume(input: Input, decisions: Decisions, from: number): void {
-    this.decideUpTo(decisions, from + width(input.codePointAt(from)));
+  private resume(input: Input, from: number): void {
+    this.decideUpTo(from + width(input.codePointAt(from)));
     this.afterEmptyMatch = false;
-    this.announced = -1;
     this.vm.restart(this.decided);
   }
 
-  private match(decisions: Decisions): void {
-    const { rule, start, end, captures } = this.vm.accepted();
-    this.decideUpTo(decisions, start);
-    decisions.match(rule, start, end, captures);
-    this.decided = end;
-    this.announced = -1;
-    this.afterEmptyMatch = start === end;
-    if (!this.afterEmptyMatch) this.vm.restart(end);
+  private match(): ScannedMatch {
+    const match = this.vm.accepted();
+    this.decided = match.end;
+    this.afterEmptyMatch = match.start === match.end;
+    if (!this.afterEmptyMatch) this.vm.restart(match.end);
+    return match;
   }
 
-  private decideUpTo(decisions: Decisions, to: number): void {
-    if (to <= this.decided) return;
-    decisions.outside(this.decided, to);
-    this.decided = to;
+  private decideUpTo(to: number): void {
+    this.decided = Math.max(this.decided, to);
   }
 }

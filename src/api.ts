@@ -1,42 +1,23 @@
 import { compile } from './core/compiled-pattern.ts';
 import {
   createChunkProcessor,
-  segments,
-  type Match,
-  type Segment,
-  type ChunkProcessor,
+  type StreamEvent,
 } from './core/chunk-processor.ts';
-import { replacing, type Replacement } from './core/replacement.ts';
 import { parse, type Flags } from './core/syntax.ts';
-
-export const literal = (value: string): Replacement => ({
-  kind: 'literal',
-  value,
-});
-
-export const template = (source: string): Replacement => ({
-  kind: 'template',
-  source,
-});
-
-export const mapMatch = (apply: (match: Match) => string): Replacement => ({
-  kind: 'map',
-  apply,
-});
+import { matchReplacer, type Replacement } from './replacement.ts';
 
 export interface MatchOptions {
   readonly maxMatchLength?: number;
 }
 
-export interface Replacer {
-  write(chunk: string): string;
-  finish(): string;
+export interface ChunkTransform<Output> {
+  write(chunk: string): Output;
+  finish(): Output;
 }
 
-export interface Matcher {
-  write(chunk: string): Segment[];
-  finish(): Segment[];
-}
+export type Replacer = ChunkTransform<string>;
+
+export type Matcher = ChunkTransform<StreamEvent[]>;
 
 export interface Pattern {
   readonly source: string;
@@ -82,8 +63,8 @@ function readSource(
 }
 
 function checked<Output>(
-  inner: ChunkProcessor<Output>,
-): ChunkProcessor<Output> {
+  inner: ChunkTransform<Output>,
+): ChunkTransform<Output> {
   let status: 'ready' | 'running' | 'finished' | 'failed' = 'ready';
   function run(final: boolean, operation: () => Output): Output {
     if (status !== 'ready')
@@ -124,32 +105,6 @@ function limitOf({ maxMatchLength = Infinity }: MatchOptions): number {
   return maxMatchLength;
 }
 
-function replacementOf(replacement: Replacement): Replacement {
-  switch (replacement?.kind) {
-    case 'literal':
-      if (typeof replacement.value !== 'string') break;
-      return replacement;
-    case 'template':
-      if (typeof replacement.source !== 'string') break;
-      return replacement;
-    case 'map': {
-      const { apply } = replacement;
-      if (typeof apply !== 'function') break;
-      return mapMatch((match) => {
-        const text = apply(match);
-        if (typeof text !== 'string')
-          throw new TypeError(
-            `The mapMatch function must return a string, not ${typeof text}.`,
-          );
-        return text;
-      });
-    }
-  }
-  throw new TypeError(
-    'The replacement must come from literal(), template() or mapMatch().',
-  );
-}
-
 export function compilePattern(
   pattern: string | RegExp,
   flags?: string,
@@ -161,19 +116,19 @@ export function compilePattern(
     replacement: Replacement,
     options: MatchOptions = {},
   ): Replacer {
-    const collector = replacing(
-      replacementOf(replacement),
+    const replaceMatches = matchReplacer(
+      replacement,
       compiledPattern.captures[0],
     );
-    return checked(
-      createChunkProcessor(compiledPattern, limitOf(options), collector),
-    );
+    const processor = createChunkProcessor(compiledPattern, limitOf(options));
+    return checked({
+      write: (chunk) => replaceMatches(processor.write(chunk)),
+      finish: () => replaceMatches(processor.finish()),
+    });
   }
 
   function matcher(options: MatchOptions = {}): Matcher {
-    return checked(
-      createChunkProcessor(compiledPattern, limitOf(options), segments()),
-    );
+    return checked(createChunkProcessor(compiledPattern, limitOf(options)));
   }
 
   return { source, flags: canonical, matcher, replacer };

@@ -1,6 +1,11 @@
-import { compilePattern, type MatchOptions, type Pattern } from '../api.ts';
-import type { Segment, ChunkProcessor } from '../core/chunk-processor.ts';
-import type { Replacement } from '../core/replacement.ts';
+import {
+  compilePattern,
+  type ChunkTransform,
+  type MatchOptions,
+  type Pattern,
+} from '../api.ts';
+import type { StreamEvent } from '../core/chunk-processor.ts';
+import type { Replacement } from '../replacement.ts';
 
 export interface MatchStreamOptions extends MatchOptions {
   readonly pattern: string | RegExp | Pattern;
@@ -22,7 +27,7 @@ function resolve({ pattern, flags }: MatchStreamOptions): Pattern {
 }
 
 function transform<Output, Chunk>(
-  processor: ChunkProcessor<Output>,
+  processor: ChunkTransform<Output>,
   chunks: (output: Output) => readonly Chunk[],
 ): TransformStream<string, Chunk> {
   const send = (
@@ -46,5 +51,5 @@ export const replaceInStream = (
 
 export const matchInStream = (
   options: MatchStreamOptions,
-): TransformStream<string, Segment> =>
-  transform(resolve(options).matcher(options), (segments) => segments);
+): TransformStream<string, StreamEvent> =>
+  transform(resolve(options).matcher(options), (events) => events);

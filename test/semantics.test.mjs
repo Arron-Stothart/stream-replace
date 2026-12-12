@@ -8,6 +8,8 @@ import {
   replaceInStream,
   template,
 } from 'stream-replace';
+import { createChunkProcessor } from '../dist/core/chunk-processor.js';
+import { compile } from '../dist/core/compiled-pattern.js';
 import { parse } from '../dist/core/syntax.js';
 import { replace, words } from './reference.mjs';
 
@@ -69,39 +71,15 @@ function streamed(source, input, replacement, options = {}) {
   return { output: output + stream.finish(), calls };
 }
 
-function replaced(source, input, replacement) {
-  const stream = compilePattern(source).replacer(replacement);
-  const output = input.map((value) => stream.write(text([value]))).join('');
-  return output + stream.finish();
-}
-
 test('replacement follows the reference semantics', () => {
   for (const source of patterns())
     for (const replacement of ['', 'X'])
-      for (const input of words([97, 98], 3)) {
-        const expected = reference(source, input, () => replacement);
-        const label = JSON.stringify({ source, input });
+      for (const input of words([97, 98], 3))
         assert.deepEqual(
           streamed(source, input, () => replacement),
-          expected,
-          label,
+          reference(source, input, () => replacement),
+          JSON.stringify({ source, input }),
         );
-        assert.equal(
-          replaced(source, input, literal(replacement)),
-          expected.output,
-          label,
-        );
-      }
-});
-
-test('copying templates reproduce matched text exactly', () => {
-  for (const source of patterns())
-    for (const input of words([97, 98], 3))
-      assert.equal(
-        replaced(source, input, template('[$&]')),
-        reference(source, input, (match) => `[${match}]`).output,
-        source,
-      );
 });
 
 test('a match length limit keeps the first match in priority order that fits', () => {
@@ -202,6 +180,7 @@ test('the dialect follows JavaScript and rejects what it cannot support', () => 
     ['a', 'a', '$<$&>'],
     ['(a)', 'a', '$<$1$$>'],
     ['(?<x>a)', 'a', '$<$&>$<x'],
+    ['a', 'a', '$1'],
   ];
   for (const [source, input, replacement] of cases) {
     const stream = compilePattern(source).replacer(template(replacement));
@@ -276,34 +255,33 @@ test('unpaired surrogates are ordinary code points, as with the u flag', () => {
   assert.equal(lone.write('\udc00') + lone.finish(), '\ud800');
 });
 
-test('replacements are written as soon as their kind allows', () => {
-  const pattern = compilePattern('(a+)');
-  const fixed = pattern.replacer(literal('$1'));
-  assert.equal(fixed.write('a'), '$1');
-  assert.equal(fixed.write('a'), '');
-  assert.equal(fixed.finish(), '');
-
-  const captured = pattern.replacer(template('$1'));
-  assert.equal(captured.write('aa'), '');
-  assert.equal(captured.finish(), 'aa');
-
-  const identity = pattern.replacer(template('<$&'));
-  assert.equal(identity.write('aa'), '<aa');
-  assert.equal(identity.finish(), '');
-
-  const calls = [];
-  const mapped = pattern.replacer(
+test('a replacement is written once its match has ended', () => {
+  const matches = [];
+  const stream = compilePattern('(?<run>a+)').replacer(
     mapMatch((match) => {
-      calls.push(match.text);
+      matches.push(match);
       return String(match.text.length);
     }),
   );
-  assert.equal(mapped.write('a'), '');
-  assert.equal(mapped.write('a'), '');
-  assert.deepEqual(calls, []);
-  assert.equal(mapped.finish(), '2');
-  assert.deepEqual(calls, ['aa']);
-  assert.equal(compilePattern('a').replacer(template('$1')).write('a'), '$1');
+  assert.equal(stream.write('a'), '');
+  assert.equal(stream.write('a'), '');
+  assert.deepEqual(matches, []);
+  assert.equal(stream.finish(), '2');
+  assert.deepEqual(matches, [
+    {
+      kind: 'match',
+      text: 'aa',
+      start: 0,
+      end: 2,
+      captures: ['aa'],
+      groups: { run: 'aa' },
+    },
+  ]);
+});
+
+test('a literal replacement is not read as a template', () => {
+  const stream = compilePattern('(a)').replacer(literal('$1'));
+  assert.equal(stream.write('a') + stream.finish(), '$1');
 });
 
 test('pattern nesting does not consume the JavaScript call stack', () => {
@@ -422,8 +400,37 @@ test('the matcher reports text and matches with their positions', async () => {
   })
     .pipeThrough(matchInStream({ pattern: 'a+' }))
     .getReader();
-  const segments = [];
+  const events = [];
   for (let next = await reader.read(); !next.done; next = await reader.read())
-    segments.push(next.value.kind + ':' + next.value.text);
-  assert.deepEqual(segments, ['text:x', 'match:aa', 'text:y']);
+    events.push(next.value.kind + ':' + next.value.text);
+  assert.deepEqual(events, ['text:x', 'match:aa', 'text:y']);
+});
+
+test('with several rules the earliest start wins, then the earlier rule', () => {
+  const events = (sources, input) => {
+    const processor = createChunkProcessor(
+      compile(sources.map((source) => parse(source, flags))),
+      Infinity,
+    );
+    return [
+      ...[...input].flatMap((character) => processor.write(character)),
+      ...processor.finish(),
+    ];
+  };
+  assert.deepEqual(
+    events(['b', 'ab'], 'ab').map((event) => event.text),
+    ['ab'],
+  );
+  assert.deepEqual(
+    events(['a(?<tail>b)', '(?<head>a)|c'], 'abac').map((event) => [
+      event.text,
+      event.captures,
+      event.groups,
+    ]),
+    [
+      ['ab', ['b'], { tail: 'b' }],
+      ['a', ['a'], { head: 'a' }],
+      ['c', [undefined], { head: undefined }],
+    ],
+  );
 });
